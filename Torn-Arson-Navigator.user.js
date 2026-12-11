@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn-Arson-Navigator
 // @namespace    https://github.com/ShavedW00kie/
-// @version      1.0.4
+// @version      1.0.5
 // @description  Highlights the current and upcoming item for the selected Torn Arson job, with Safety and nerve-saving Efficiency modes.
 // @author       ShavedW00kie (Torn: ThaWookie [2954173] )
 // @license      BSD-3-Clause
@@ -45,7 +45,9 @@
     const TRIGGER = 'button[aria-label="Select item" i],button[aria-label="Change item" i],button' + cssPart("itemButton");
     const REQUEST = cssPart("requestIcon");
     const REQUESTS = cssPart("requestIcons");
-    const COMMIT = cssPart("commitButtonSection") + ",.commit-button," + cssPart("commitButton");
+    const COMMIT = cssPart("commitButtonSection") + ",.commit-button,.commit-button-button," +
+        cssPart("commitButton") + "," + cssPart("mobileCommitButtonSection");
+    const CONTROL = 'button,[role="button"],input[type="button"],input[type="submit"]';
     const MOTIVES = new Set(["vendetta", "business", "emotional", "intimidation", "cover-up",
         "cover up", "criminal", "superstition", "ideological", "redevelopment", "fraud"]);
     const groups = { igniter: /\bignit(?:e|o)rs?\b/, liquid: /\bliquids?\b/, solid: /\bsolids?\b/,
@@ -214,18 +216,43 @@
         const key = place && story ? norm(place) + "|" + norm(story) : "";
         return { place, story, key };
     }
-    function actionOf(text) {
-        const match = norm(text).match(/^(?:attempt\s+)?(plant(?:\s+evidence)?|inquire|breach|place|ignite|stoke|dampen|collect|abandon)(?=$|[\s:(]|\d)/);
-        return match ? (match[1].startsWith("plant") ? "plant" : match[1]) : "";
+    // A compact crime button can show only the nerve cost. Inspect just this
+    // job's action controls, never its title, requests, other rows or picker.
+    function controlAction(el, row) {
+        const scoped = Boolean(el.closest(COMMIT));
+        const verbs = new Set();
+        const scan = value => {
+            const s = norm(value).replace(/_/g, " ");
+            if (!s || s.length > 180) return;
+            if (!scoped && !/^(?:attempt\s+)?(?:plant|inquire|breach|place|ignite|stoke|dampen|collect|abandon)(?![a-z])/.test(s)) return;
+            for (const match of s.matchAll(/(?:^|[^a-z])(plant|inquire|breach|place|ignite|stoke|dampen|collect|abandon)(?![a-z])/g)) {
+                verbs.add(match[1]);
+            }
+        };
+        scan(el.innerText);
+        const attrs = ["aria-label", "title", "data-action", "data-label", "data-testid", "alt", "value"];
+        for (const node of [el, ...all(el, "[aria-label],[aria-labelledby],[data-action],[data-label],[data-testid],[title],[alt],[value],svg title")]) {
+            if (node !== el && !visible(node) && node.localName !== "title") continue;
+            for (const attr of attrs) scan(node.getAttribute(attr));
+            if (node.localName === "title" && visible(node.closest("svg"))) scan(node.textContent);
+            for (const id of clean(node.getAttribute("aria-labelledby")).split(" ").filter(Boolean)) {
+                const label = document.getElementById(id);
+                if (label && row.contains(label) && !label.closest(MENU + "," + REQUESTS + "," + cssPart("titleSection"))) scan(label.textContent);
+            }
+        }
+        return verbs.size > 1 ? "conflict" : [...verbs][0] || "";
     }
     function readAction(row) {
-        const box = firstVisible(all(row, COMMIT));
-        const candidates = box ? [box, ...all(box, "button,[role=button]")] : all(row, "button");
-        for (const el of candidates.filter(visible)) {
-            const verb = actionOf(el.innerText || el.textContent) || actionOf(aria(el));
-            if (verb) return verb;
+        const boxes = all(row, COMMIT).filter(el => visible(el) && !el.closest(MENU));
+        const candidates = boxes.length ? boxes : all(row, CONTROL).filter(el => visible(el) &&
+            !el.matches(TRIGGER) && !el.closest(MENU + "," + cssPart("itemSection") + "," + cssPart("titleSection")));
+        const actions = new Set();
+        for (const el of candidates) {
+            if (boxes.some(b => b !== el && b.contains(el))) continue;
+            const verb = controlAction(el, row);
+            if (verb) actions.add(verb);
         }
-        return "";
+        return actions.size > 1 ? "conflict" : [...actions][0] || "";
     }
     function parseRules(labels) {
         const rules = { min: 0, max: 100, numeric: false, cap: false, types: new Set(), exact: "",
@@ -276,7 +303,7 @@
             (rules.badges.has("suspicious") && (rules.badges.has("insurance") || rules.badges.has("accidental")));
         return rules;
     }
-    function readRow(row) {
+    function readRow(row, cards = [], picker = null, chosen = null) {
         const icons = all(row, REQUEST);
         const requestBox = q(row, REQUESTS);
         const fallback = requestBox ? all(requestBox, '[role="img"]') : all(row, '[role="img"][aria-label]').filter(el =>
@@ -295,21 +322,98 @@
         const count = flame.match(/\b([1-5])\s+flames?\b/);
         const rules = parseRules(labels);
         rules.areas = count ? Number(count[1]) : 1;
-        return { labels, rules, readable: Boolean(raw.length || requestBox),
-            damage: damage !== null && damage <= 100 ? damage : null, flame, action: readAction(row) };
+        const state = { labels, rules, readable: Boolean(raw.length || requestBox),
+            damage: damage !== null && damage <= 100 ? damage : null, flame,
+            action: "", source: "unresolved", picker: "" };
+        state.context = [labels.join("|"), state.damage, flame].join("/");
+        resolveAction(row, state, cards, picker, chosen);
+        return state;
+    }
+    function groupKind(group) {
+        const heading = q(group, cssPart("heading") + ',[role="heading"]');
+        return groupOf(clean(heading?.textContent) || aria(group)) ||
+            groupOf(clean(group?.className).replace(/___[^\s]+/g, ""));
+    }
+    function resolveAction(row, state, cards, picker, chosen) {
+        const native = readAction(row);
+        function set(verb, source) {
+            state.action = verb;
+            state.source = source;
+        }
+        const blocked = new Set();
+        const ready = new Set(cards.filter(c => c.usable).map(c => c.kind));
+        if (picker) {
+            // The grey columns can remain mounted even if their individual
+            // disabled buttons have no accessible name in a WebView.
+            for (const group of all(picker, cssPart("group"))) {
+                if (!visible(group)) continue;
+                const kind = groupKind(group);
+                if (kind && group.matches(cssPart("unusable") + "," + cssPart("disabled") + ',[aria-disabled="true"]')) blocked.add(kind);
+            }
+            for (const c of cards) if (!c.usable && (c.future || c.blocked) && !ready.has(c.kind)) blocked.add(c.kind);
+            state.picker = cards.length + " named, enabled " + ([...ready].join("+") || "none") +
+                ", inactive " + ([...blocked].join("+") || "none");
+        }
+        if (native === "conflict") return set("", "conflicting controls");
+        if (!picker) {
+            if (native) return set(native, "control");
+            if (chosen?.action && chosen.context === state.context && chosen.mode === mode) return set(chosen.action, "selection");
+            return;
+        }
+        if (native && !["place", "ignite", "stoke", "dampen"].includes(native)) return set(native, "control");
+        const off = /\b(?:off|unlit|inactive|out|extinguished|not burning)\b/.test(state.flame);
+        const live = !off && /\b(?:on|active|burning|low|medium|moderate|high|red|critical|extreme|maximum)\b/.test(state.flame);
+        const material = [...ready].some(k => fuels.has(k));
+        const tool = ready.has("igniter");
+        const damp = ready.has("dampener");
+        const prop = ready.has("evidence") || (state.rules.props &&
+            questChoice(cards, state.rules, identity(row).key).card?.usable);
+        // Keep explicit entry/exit prompts authoritative. Suppress a stale
+        // material button during a transition to a visibly different stage.
+        if ((["place", "ignite"].includes(native) && live && damp) ||
+                (["stoke", "dampen"].includes(native) && off && state.damage === 0 && blocked.has("dampener"))) {
+            return set("", "conflicting picker");
+        }
+        // Some PDA layouts set aria-disabled on the two tools without a
+        // group class. Such a tool can be blue, never green, during Place.
+        if ((!native || native === "place") && !live && !tool && !damp && state.damage === 0 &&
+                material && blocked.has("igniter") && blocked.has("dampener")) {
+            for (const c of cards) {
+                if (c.kind === "igniter" && c.blocked && CARDS[c.key] && c.previewable) c.future = true;
+            }
+        }
+        if (native) return set(native, "control");
+        // Damage alone is insufficient. Demand corroboration from this picker.
+        if ((tool && damp) || (damp && off) || (off && state.damage > 0) ||
+                (tool && (live || state.damage > 0)) || (prop && (material || tool || damp || live))) {
+            return set("", "conflicting picker");
+        }
+        if (prop && state.rules.props && !state.damage) return set("plant", "picker");
+        if (damp && (live || state.damage > 0)) return set(material ? "stoke" : "dampen", "picker");
+        if (live && material && !blocked.has("dampener")) return set("stoke", "picker");
+        if (live || state.damage !== 0 || damp) return;
+        if (tool && (off || blocked.has("dampener"))) return set("ignite", "picker");
+        if (material && blocked.has("igniter") && (off || blocked.has("dampener"))) set("place", "picker");
+    }
+    function selectedAction(state, card) {
+        if (state.action === "plant") return "plant";
+        if (["place", "ignite"].includes(state.action)) {
+            return card.kind === "igniter" ? "ignite" : fuels.has(card.kind) ? "place" : "";
+        }
+        if (liveStage(state)) return card.kind === "dampener" ? "dampen" : fuels.has(card.kind) ? "stoke" : "";
+        return "";
     }
     function optionsFrom(menu) {
         const result = [];
         for (const el of all(menu, 'button,[role="option"]')) {
             if (!visible(el)) continue;
-            const label = aria(el) || clean(el.title) || clean(q(el, "img[alt]")?.alt);
+            const label = aria(el) || aria(q(el, "[aria-label]")) || clean(el.title) || clean(q(el, "img[alt]")?.alt);
+            if (!label || /^(?:(?:item )?locked|unknown item|select item)\b/i.test(label)) continue;
             const name = clean(label.split(/(?:[\s,(]+\d[\d,.\s]*\s*(?:owned|available|in stock)\b|[\s,(]+(?:igniting|stoking|placing|spreading|dampening)\s+is\b|[\s,(]+(?:not owned|none owned|out of stock|recommended|requested|unavailable|locked|selected)\b)/i)[0]).replace(/[,;(]+$/, "");
             const key = cardKey(name);
-            if (!key || /^(?:item locked|locked|unknown item|select item)$/.test(key)) continue;
+            if (!key) continue;
             const group = el.closest(cssPart("group"));
-            const groupName = clean(q(group, cssPart("heading") + ',[role="heading"]')?.textContent) ||
-                clean(group?.className).replace(/___[^\s]+/g, "");
-            const kind = groupOf(groupName) || CARDS[key]?.[0] || "other";
+            const kind = groupKind(group) || CARDS[key]?.[0] || "other";
             const quantityMatch = label.match(/(\d[\d,.\s]*)\s*(?:owned|available|in stock)\b/i);
             const quantity = quantityMatch ? Number(quantityMatch[1].replace(/[^\d]/g, "")) : null;
             const zero = quantity === 0 || /\b(?:not owned|none owned|out of stock|no (?:items? )?owned)\b/i.test(label);
@@ -323,6 +427,9 @@
             const requested = /\brequested\b/i.test(hint) && !/\bnot requested\b/i.test(hint);
             const recommended = /\brecommended\b/i.test(hint) && !/\bnot recommended\b/i.test(hint);
             result.push({ el, name, key, kind, quantity, requested, recommended,
+                blocked: !zero && !locked && disabled,
+                previewable: !el.matches(":disabled") && Boolean(el.closest('[aria-disabled="true"]')) &&
+                    !/\b(?:disabled|unavailable|requires?|missing|insufficient)\b/i.test(label),
                 usable: !zero && !locked && !phaseOnly && !disabled,
                 future: !zero && !locked && phaseOnly });
         }
@@ -414,6 +521,8 @@
         }
         if (r.numeric && damage === null) return hold("Check the damage meter", "This job has a numeric requirement, but its current percentage is unavailable.");
         if (r.cap && damage > r.max) return hold("Damage limit exceeded", "The meter is past this job's maximum. Further items cannot reverse its recorded damage.");
+        if (record.pending) return hold("Check the result of " + record.pending.action.toUpperCase(),
+            "Reopen the picker to verify stock, or check the native result. Selecting an item does not confirm its use.");
         if (action === "plant") {
             const prop = questChoice(cards, r, record.key);
             if (!prop.card?.usable) return hold(prop.target ? "Required quest item: " + prop.target : "Check Torn's required quest item",
@@ -422,9 +531,11 @@
             const starter = pick(cards, "fuel", r, "prep", true);
             return plan(named("Plant", prop.card), starter ? named("Then place", starter, " if offered") : actionStep("Open the material picker after Plant"), "This item matches the active quest.");
         }
-        if (!["place", "ignite", "stoke", "dampen"].includes(action)) return hold("Check the current action", "The native action label has not resolved.");
-        if (record.pending) return hold("Check the result of " + record.pending.action.toUpperCase(),
-            "Reopen the picker to verify stock, or check the native result. Selecting an item does not confirm its use.");
+        if (!["place", "ignite", "stoke", "dampen"].includes(action)) {
+            return hold("Reopen the item picker", state.source.startsWith("conflicting") ?
+                "The job controls disagree. Wait for Torn to finish updating." :
+                "The action and available tiles are unclear. Check the job or copy the logs in Settings.", "Check the updated row");
+        }
         const active = liveStage(state);
         const fuel = pick(cards, "fuel", r, active ? "active" : "prep");
         const tool = pick(cards, "igniter", r, "prep");
@@ -625,9 +736,10 @@
             setText(ui.stripNow, "1  " + p.now.title);
             setText(ui.stripNext, "2  " + p.next.title);
         }
-        const key = [job?.key, mode, state?.action, p.now.title, p.next.title, p.reason].join("|");
+        const key = [job?.key, mode, state?.action, state?.source, state?.picker, state?.flame, p.now.title, p.next.title, p.reason].join("|");
         if (key !== lastLogged && job) {
-            debug("Guidance", { job: job.story, mode, action: state?.action, damage: state?.damage,
+            debug("Guidance", { job: job.story, mode, action: state?.action, actionSource: state?.source,
+                picker: state?.picker || "closed", flame: state?.flame || "unreadable", damage: state?.damage,
                 requirements: state?.labels, current: p.now.title, next: p.next.title, reason: p.reason });
             lastLogged = key;
         }
@@ -857,8 +969,8 @@
         menu = pickerFor(job);
         if (menu && previousMenu !== menu) job.openSequence = (job.openSequence || 0) + 1;
         watchDetails(job.row.closest(WRAPPER) || job.row, menu);
-        const state = readRow(job.row);
         const cards = menu ? optionsFrom(menu) : [];
+        const state = readRow(job.row, cards, menu, job.chosen);
         const time = performance.now();
         reconcile(job, state, cards, Boolean(menu), time);
         if (menu) job.lastIgniter = cards.some(c => c.kind === "igniter" && c.usable);
@@ -875,9 +987,9 @@
                 (state.action === "plant" && !job.chosen) || job.record.pending ||
                 (state.rules.cap && state.damage !== null && state.damage > state.rules.max)) {
             p = makePlan(state, [], job.record, time);
-        } else if (job.chosen && job.chosen.mode === mode &&
-                (job.lastPlan?.now.key && job.chosen.key === job.lastPlan.now.key) && job.chosen.context === [state.labels.join("|"), state.damage].join("/")) {
-            p = plan(actionStep("Confirm " + (state.action || "action").toUpperCase() + " with " + job.chosen.name),
+        } else if (job.chosen && job.chosen.mode === mode && state.action && job.chosen.action === state.action &&
+                (job.lastPlan?.now.key && job.chosen.key === job.lastPlan.now.key) && job.chosen.context === state.context) {
+            p = plan(actionStep("Confirm " + state.action.toUpperCase() + " with " + job.chosen.name),
                 actionStep(job.lastPlan?.next.title || "Recheck after the action"), "Torn will use the selected item when you press its action button.");
         } else if (job.chosen) {
             p = hold("Review " + job.chosen.name + " before confirming", "The selection or current job state differs from the last recommendation. Reopen the picker.");
@@ -913,7 +1025,7 @@
     function handleClick(event) {
         if (!onArson() || !root || !event.target?.closest || event.target.closest("#" + PANEL)) return;
         const el = event.target;
-        const button = el.closest("button,[role=button],[role=option]");
+        const button = el.closest(CONTROL + ",[role=option]");
         const opener = button?.closest(TRIGGER);
         if (opener && !opener.closest(MENU)) {
             const row = opener.closest(ROW);
@@ -922,11 +1034,12 @@
         }
         const popup = button?.closest(MENU);
         if (popup && active && pickerFor(active) === popup) {
-            const card = optionsFrom(popup).find(c => c.el === button);
+            const cards = optionsFrom(popup);
+            const card = cards.find(c => c.el === button);
             if (card?.usable) {
-                const state = readRow(active.row);
+                const state = readRow(active.row, cards, popup);
                 const { el: optionNode, ...data } = card;
-                active.chosen = { ...data, mode, context: [state.labels.join("|"), state.damage].join("/") };
+                active.chosen = { ...data, mode, action: selectedAction(state, card), context: state.context };
                 debug("Item selected", { job: active.story, item: card.name, expected: active.lastPlan?.now.key === card.key });
             }
             schedule();
@@ -934,13 +1047,15 @@
         }
         const row = el.closest(ROW);
         if (!row || !root.contains(row)) return;
-        if (!button || (!el.closest(COMMIT) && !actionOf(button.innerText) && !actionOf(aria(button)))) return;
-        if (button && (button.matches(":disabled") || button.closest('[aria-disabled="true"]'))) return;
+        if (!button || button.matches(":disabled") || button.closest('[aria-disabled="true"]')) return;
+        const clicked = controlAction(button, row);
+        if (!el.closest(COMMIT) && !clicked) return;
         if (!active || active.row !== row) selectRow(row, firstVisible(all(row, TRIGGER)));
         if (!active) return;
-        const state = readRow(row);
+        const state = readRow(row, [], null, active.chosen);
+        if (clicked && clicked !== state.action) return;
         if (state.action === "collect") records.delete(active.key);
-        if (active.chosen && ["plant", "place", "ignite", "stoke", "dampen"].includes(state.action)) {
+        if (active.chosen && state.action && active.chosen.action === state.action && active.chosen.context === state.context) {
             active.record.pending = { action: state.action, card: active.chosen, hadIgniter: active.lastIgniter,
                 beforeOutcome: nativeOutcome(row).text, openSequence: active.openSequence || 0,
                 visibilityUse: countsForVisibility(active.chosen, state.rules) };
@@ -958,7 +1073,8 @@
         observedRow = row; observedMenu = picker;
         const cfg = { childList: true, subtree: true, characterData: true, attributes: true,
             attributeFilter: ["class", "role", "hidden", "disabled", "aria-disabled", "aria-expanded",
-                "aria-controls", "aria-owns", "aria-label", "aria-selected", "aria-pressed", "aria-valuenow", "aria-valuetext", "title"] };
+                "aria-controls", "aria-owns", "aria-label", "aria-selected", "aria-pressed", "aria-valuenow", "aria-valuetext",
+                "aria-labelledby", "title", "alt", "data-action", "data-testid", "data-label", "value", "id"] };
         if (row) detailObserver.observe(row, cfg);
         if (picker && !row?.contains(picker)) detailObserver.observe(picker, cfg);
         if (picker && layoutObserver) {
@@ -1006,7 +1122,7 @@
         document.addEventListener("scroll", () => { if (menu) positionNote(); }, { passive: true, capture: true });
         document.addEventListener("visibilitychange", () => { if (!document.hidden) schedule(); });
         window.addEventListener("pagehide", leave);
-        debug("Started", { version: "1.0.4", networkRequests: 0 });
+        debug("Started", { version: "1.0.5", networkRequests: 0 });
         void loadMode();
         schedule();
     }
@@ -3187,4 +3303,4 @@ function initializeModularDebugger(scriptNamespace) {
     else start();
 })(typeof GM_info !== "undefined" && GM_info?.script?.name ? GM_info :
     typeof GM !== "undefined" && GM.info?.script?.name ? GM.info :
-    { script: { name: "Torn-Arson-Navigator", version: "1.0.4" } });
+    { script: { name: "Torn-Arson-Navigator", version: "1.0.5" } });
